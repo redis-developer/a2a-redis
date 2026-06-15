@@ -26,7 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "redis>=4.0.0",
-    "a2a-sdk>=0.2.16",
+    "a2a-sdk>=1.1.0,<2",
     "uvicorn>=0.35.0",
 ]
 dynamic = ["version"]
@@ -41,6 +41,10 @@ dev = [
     "mypy",
     "ruff",
 ]
+encryption = ["cryptography>=42.0"]
+
+[project.scripts]
+a2a-redis-migrate = "a2a_redis.migrate:main"
 
 [project.urls]
 Homepage = "https://github.com/redis-developer/a2a-redis"
@@ -97,6 +101,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "--cov=a2a_redis --cov-report=term-missing"
+markers = [
+    "e2e: end-to-end subprocess-driven tests (opt out with -m 'not e2e')",
+]
 
 [dependency-groups]
 dev = [

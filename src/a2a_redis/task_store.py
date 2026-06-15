@@ -1,299 +1,497 @@
 """Redis-backed task store implementations for the A2A Python SDK."""
 
+import base64
+import binascii
 import json
-from typing import Any, Dict, List, Optional, Union
+from datetime import timezone
+from typing import Any, Dict, List, Optional
 
 import redis.asyncio as redis
+from google.protobuf.json_format import MessageToDict, ParseDict
+
 from a2a.server.context import ServerCallContext
+from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
-from a2a.types import Task
+from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
+from a2a.utils.constants import (
+    DEFAULT_LIST_TASKS_PAGE_SIZE,
+    MAX_LIST_TASKS_PAGE_SIZE,
+)
+from a2a.utils.errors import InvalidParamsError
 
 
-class RedisTaskStore(TaskStore):
-    """Redis hash-backed TaskStore with JSON serialization for complex objects.
+class _RedisTaskStoreBase(TaskStore):
+    """Shared base for Redis-backed TaskStores (v1.1 contract).
 
-    General-purpose task storage using Redis hashes. For JSON-native features,
-    consider RedisJSONTaskStore instead.
+    Provides owner-scoped keys, a per-owner secondary index, filtering, and
+    pagination. Subclasses override only the payload storage hooks
+    (``_write_payload`` / ``_read_payload`` / ``_delete_payload``) to choose
+    between hash-encoded and RedisJSON-encoded persistence.
     """
 
-    def __init__(self, redis_client: redis.Redis, prefix: str = "task:"):
+    # Over-fetch multiplier when filters might reduce the in-page hit count.
+    _OVER_FETCH = 4
+
+    def __init__(
+        self,
+        redis_client: redis.Redis,
+        prefix: str = "task:",
+        owner_resolver: OwnerResolver = resolve_user_scope,
+    ):
         """Initialize the Redis task store.
 
         Args:
-            redis_client: Redis client instance
-            prefix: Key prefix for task storage
+            redis_client: Redis client instance.
+            prefix: Key prefix for task storage.
+            owner_resolver: Callable mapping ServerCallContext -> owner string.
         """
         self.redis = redis_client
         self.prefix = prefix
+        self._owner_resolver = owner_resolver
 
-    def _task_key(self, task_id: str) -> str:
-        """Generate the Redis key for a task."""
-        return f"{self.prefix}{task_id}"
+    # ---------------- Key helpers ----------------
 
-    def _serialize_data(self, data: Union[Dict[str, Any], Task]) -> Dict[str, str]:
-        """Serialize task data for Redis storage."""
-        # Convert Task to dict if necessary
-        if hasattr(data, "model_dump") and callable(getattr(data, "model_dump")):
-            data_dict = data.model_dump()  # type: ignore[misc]
-        else:
-            data_dict = data  # type: ignore[assignment]
+    def _task_key(self, owner: str, task_id: str) -> str:
+        """Generate the owner-scoped Redis key for a task."""
+        return f"{self.prefix}{owner}:{task_id}"
 
-        serialized: Dict[str, str] = {}
-        for key, value in data_dict.items():  # type: ignore[misc]
-            key_str = str(key)  # type: ignore[misc]
-            if isinstance(value, (dict, list)):
-                serialized[key_str] = json.dumps(value, default=str)
-            elif hasattr(value, "model_dump") and callable(  # type: ignore[misc]
-                getattr(value, "model_dump")  # type: ignore[misc]
-            ):
-                # Handle Pydantic models by marking them and serializing their dict representation
-                serialized[key_str] = json.dumps(
-                    {
-                        "_type": value.__class__.__module__  # type: ignore[misc]
-                        + "."
-                        + value.__class__.__name__,  # type: ignore[misc]
-                        "_data": value.model_dump(),  # type: ignore[misc]
-                    },
-                    default=str,
-                )
-            else:
-                if value is None:
-                    serialized[key_str] = "null"  # JSON null representation
-                else:
-                    serialized[key_str] = str(value)  # type: ignore[misc]
-        return serialized
+    def _index_key(self, owner: str) -> str:
+        """Sorted-set index of (score=-micros, member=micros:task_id)."""
+        return f"{self.prefix}idx:{owner}"
 
-    def _deserialize_data(self, data: Dict[bytes, bytes]) -> Dict[str, Any]:
-        """Deserialize task data from Redis."""
-        if not data:
-            return {}
+    def _index_score_key(self, owner: str) -> str:
+        """Hash mapping task_id -> current score in the sorted set."""
+        return f"{self.prefix}idxscore:{owner}"
 
-        result: Dict[str, Any] = {}
-        for key, value in data.items():
-            key_str = key.decode()
-            value_str = value.decode()
+    @staticmethod
+    def _now_micros(task: Task) -> int:
+        """Return last_updated as microseconds-since-epoch, 0 if unset."""
+        if task.HasField("status") and task.status.HasField("timestamp"):
+            dt = task.status.timestamp.ToDatetime(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1_000_000)
+        return 0
 
-            # Try to deserialize JSON data
+    @staticmethod
+    def _index_member(micros: int, task_id: str) -> str:
+        """Build the sorted-set member: zero-padded micros + task_id."""
+        # 20 digits accommodates any positive int64 micros value.
+        return f"{micros:020d}:{task_id}"
+
+    # ---------------- Payload hooks (subclass override) ----------------
+
+    def _write_payload(
+        self,
+        pipe: Any,
+        task_key: str,
+        task_dict: Dict[str, Any],
+        owner: str,
+        task: Task,
+        last_updated: str,
+    ) -> None:
+        """Stage payload write on the given pipeline. Subclasses override."""
+        raise NotImplementedError
+
+    async def _read_payload(self, task_key: str) -> Optional[Dict[str, Any]]:
+        """Return the stored task payload as a dict, or None if absent."""
+        raise NotImplementedError
+
+    def _stage_payload_delete(self, pipe: Any, task_key: str) -> None:
+        """Stage payload deletion on the given pipeline."""
+        raise NotImplementedError
+
+    async def _fetch_payloads(
+        self, owner: str, task_ids: List[str]
+    ) -> List[Optional[Dict[str, Any]]]:
+        """Fetch many task payloads as dicts. Subclasses may optimize."""
+        results: List[Optional[Dict[str, Any]]] = []
+        for tid in task_ids:
+            results.append(await self._read_payload(self._task_key(owner, tid)))
+        return results
+
+    # ---------------- CRUD ----------------
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        """Save a task to Redis under the resolved owner scope."""
+        owner = self._owner_resolver(context)
+        task_dict = MessageToDict(task)
+        micros = self._now_micros(task)
+        last_updated = ""
+        if task.status.HasField("timestamp"):
+            last_updated = task.status.timestamp.ToDatetime().isoformat()
+
+        task_key = self._task_key(owner, task.id)
+        index_key = self._index_key(owner)
+        score_key = self._index_score_key(owner)
+
+        # Look up prior score so we can remove the stale index member.
+        prior_score_raw = await self.redis.hget(score_key, task.id)
+        prior_score: Optional[int] = None
+        if prior_score_raw is not None:
+            if isinstance(prior_score_raw, bytes):
+                prior_score_raw = prior_score_raw.decode()
             try:
-                json_data = json.loads(value_str)
-                # Check if this is a serialized Pydantic model
-                if (
-                    isinstance(json_data, dict)
-                    and "_type" in json_data
-                    and "_data" in json_data
-                ):
-                    # Reconstruct the original object
-                    type_name = json_data["_type"]  # type: ignore[misc]
-                    if type_name == "a2a.types.TaskStatus":
-                        from a2a.types import TaskStatus, TaskState
+                prior_score = int(prior_score_raw)
+            except (TypeError, ValueError):
+                prior_score = None
 
-                        data_dict = json_data["_data"]  # type: ignore[misc]
-                        # Convert state string back to TaskState enum
-                        if "state" in data_dict and isinstance(data_dict["state"], str):
-                            data_dict["state"] = TaskState(data_dict["state"])
-                        result[key_str] = TaskStatus(**data_dict)  # type: ignore[misc]
-                    else:
-                        # For unknown types, just return the data dict
-                        result[key_str] = json_data["_data"]
-                else:
-                    result[key_str] = json_data
-            except json.JSONDecodeError:
-                result[key_str] = value_str
+        new_score = -micros
+        new_member = self._index_member(micros, task.id)
 
-        return result
+        pipe = self.redis.pipeline(transaction=True)
+        if prior_score is not None:
+            prior_micros = -prior_score
+            prior_member = self._index_member(prior_micros, task.id)
+            pipe.zrem(index_key, prior_member)
+        pipe.zadd(index_key, {new_member: new_score})
+        pipe.hset(score_key, task.id, str(new_score))
+        self._write_payload(pipe, task_key, task_dict, owner, task, last_updated)
+        await pipe.execute()
 
-    async def save(self, task: Task, context: ServerCallContext | None = None) -> None:
-        """Save a task to Redis.
+    async def get(self, task_id: str, context: ServerCallContext) -> Optional[Task]:
+        """Retrieve a task for the resolved owner, or None if absent."""
+        owner = self._owner_resolver(context)
+        task_dict = await self._read_payload(self._task_key(owner, task_id))
+        if not task_dict:
+            return None
+        task = Task()
+        ParseDict(task_dict, task)
+        return task
 
-        Args:
-            task: Task instance to save
-            context: Optional server call context (unused, for interface compatibility)
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        """Delete a task for the resolved owner; no-op when absent."""
+        owner = self._owner_resolver(context)
+        task_key = self._task_key(owner, task_id)
+        index_key = self._index_key(owner)
+        score_key = self._index_score_key(owner)
+
+        prior_score_raw = await self.redis.hget(score_key, task_id)
+        prior_score: Optional[int] = None
+        if prior_score_raw is not None:
+            if isinstance(prior_score_raw, bytes):
+                prior_score_raw = prior_score_raw.decode()
+            try:
+                prior_score = int(prior_score_raw)
+            except (TypeError, ValueError):
+                prior_score = None
+
+        pipe = self.redis.pipeline(transaction=True)
+        if prior_score is not None:
+            prior_micros = -prior_score
+            prior_member = self._index_member(prior_micros, task_id)
+            pipe.zrem(index_key, prior_member)
+            pipe.hdel(score_key, task_id)
+        self._stage_payload_delete(pipe, task_key)
+        await pipe.execute()
+
+    # ---------------- list() helpers ----------------
+
+    @staticmethod
+    def _encode_page_token(offset: int, owner: str) -> str:
+        """Encode the cursor as base64(JSON({offset, owner}))."""
+        payload = json.dumps({"offset": offset, "owner": owner}).encode("utf-8")
+        return base64.b64encode(payload).decode("utf-8")
+
+    @staticmethod
+    def _decode_page_token(token: str, owner: str) -> int:
+        """Decode the cursor, validating it matches the current owner.
+
+        Raises InvalidParamsError on any malformed/owner-mismatched token.
         """
-        serialized_data = self._serialize_data(task)
-        await self.redis.hset(self._task_key(task.id), mapping=serialized_data)  # type: ignore[misc]
+        encoded = token
+        # Tolerate missing base64 padding the same way upstream does.
+        missing_padding = len(encoded) % 4
+        if missing_padding:
+            encoded = encoded + ("=" * (4 - missing_padding))
+        try:
+            raw = base64.b64decode(encoded.encode("utf-8")).decode("utf-8")
+            data = json.loads(raw)
+        except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+            raise InvalidParamsError(f"Invalid page token: {token}") from exc
+        if not isinstance(data, dict):
+            raise InvalidParamsError(f"Invalid page token: {token}")
+        offset = data.get("offset")
+        token_owner = data.get("owner")
+        if not isinstance(offset, int) or not isinstance(token_owner, str):
+            raise InvalidParamsError(f"Invalid page token: {token}")
+        if token_owner != owner:
+            raise InvalidParamsError(f"Invalid page token: {token}")
+        if offset < 0:
+            raise InvalidParamsError(f"Invalid page token: {token}")
+        return offset
 
-    async def get(
-        self, task_id: str, context: ServerCallContext | None = None
-    ) -> Optional[Task]:
-        """Retrieve a task from Redis.
+    @staticmethod
+    def _clamp_page_size(requested: int) -> int:
+        """Resolve and clamp page_size per the upstream contract."""
+        page_size = requested or DEFAULT_LIST_TASKS_PAGE_SIZE
+        if page_size < 1:
+            page_size = DEFAULT_LIST_TASKS_PAGE_SIZE
+        if page_size > MAX_LIST_TASKS_PAGE_SIZE:
+            page_size = MAX_LIST_TASKS_PAGE_SIZE
+        return page_size
 
-        Args:
-            task_id: Task identifier
-            context: Optional server call context (unused, for interface compatibility)
-
-        Returns:
-            Task instance or None if not found
-        """
-        data = await self.redis.hgetall(self._task_key(task_id))  # type: ignore[misc]
-        if not data:
+    @staticmethod
+    def _dict_to_task(task_dict: Optional[Dict[str, Any]]) -> Optional[Task]:
+        """Decode a task payload dict back into a Task message."""
+        if not task_dict:
+            return None
+        try:
+            task = Task()
+            ParseDict(task_dict, task)
+            return task
+        except Exception:
             return None
 
-        task_data = self._deserialize_data(data)  # type: ignore[arg-type]
-        return Task(**task_data)
-
-    async def delete(
-        self, task_id: str, context: ServerCallContext | None = None
-    ) -> None:
-        """Delete a task from Redis.
-
-        Args:
-            task_id: Task identifier
-            context: Optional server call context (unused, for interface compatibility)
-        """
-        await self.redis.delete(self._task_key(task_id))  # type: ignore[misc]
-
-    async def update_task(self, task_id: str, updates: Dict[str, Any]) -> bool:
-        """Update an existing task in Redis.
-
-        Args:
-            task_id: Task identifier
-            updates: Dictionary of fields to update
-
-        Returns:
-            True if task was updated, False if task doesn't exist
-        """
-        if not await self.redis.exists(self._task_key(task_id)):  # type: ignore[misc]
+    @staticmethod
+    def _passes_filters(task: Task, params: ListTasksRequest) -> bool:
+        """Apply context_id / status / status_timestamp_after filters."""
+        if params.context_id and task.context_id != params.context_id:
             return False
-
-        serialized_updates = self._serialize_data(updates)
-        await self.redis.hset(self._task_key(task_id), mapping=serialized_updates)  # type: ignore[misc]
+        if params.status:
+            # Upstream compares the enum integer value directly for in-memory,
+            # and the enum name string for DB. The integer comparison is exact
+            # and sufficient for our Task message form.
+            if not task.HasField("status"):
+                return False
+            if task.status.state != params.status:
+                return False
+        if params.HasField("status_timestamp_after"):
+            if not (task.HasField("status") and task.status.HasField("timestamp")):
+                return False
+            lhs = task.status.timestamp.ToJsonString()
+            rhs = params.status_timestamp_after.ToJsonString()
+            if lhs < rhs:
+                return False
         return True
 
-    async def list_task_ids(self, pattern: str = "*") -> List[str]:
-        """List all task IDs matching a pattern.
+    async def list(
+        self, params: ListTasksRequest, context: ServerCallContext
+    ) -> ListTasksResponse:
+        """List tasks for the resolved owner, applying filters + pagination.
 
-        Args:
-            pattern: Pattern to match task IDs against
-
-        Returns:
-            List of task IDs
+        Pagination is offset-based against the per-owner secondary index. The
+        emitted page token is opaque base64(JSON) and is validated against the
+        owner extracted from the request context.
         """
-        keys = await self.redis.keys(f"{self.prefix}{pattern}")  # type: ignore[misc]
-        return [key.decode().replace(self.prefix, "") for key in keys]  # type: ignore[misc]
+        owner = self._owner_resolver(context)
+        page_size = self._clamp_page_size(params.page_size)
 
-    async def task_exists(self, task_id: str) -> bool:
-        """Check if a task exists in Redis.
+        start_offset = 0
+        if params.page_token:
+            start_offset = self._decode_page_token(params.page_token, owner)
 
-        Args:
-            task_id: Task identifier
+        index_key = self._index_key(owner)
+        total_size = int(await self.redis.zcard(index_key))
 
-        Returns:
-            True if task exists, False otherwise
-        """
-        return bool(await self.redis.exists(self._task_key(task_id)))  # type: ignore[misc]
+        collected: List[Task] = []
+        cursor = start_offset
+        # next_cursor tracks the absolute index offset just past the last
+        # member we consumed to produce ``collected``. This is what a
+        # subsequent page_token must point to.
+        next_cursor = start_offset
+        window = page_size * self._OVER_FETCH
+        page_full = False
+        exhausted = False
+
+        while len(collected) < page_size and cursor < total_size:
+            stop = cursor + window - 1
+            members = await self.redis.zrange(index_key, cursor, stop)
+            if not members:
+                exhausted = True
+                break
+
+            # Resolve task_ids and fetch their payloads via the subclass hook.
+            task_ids: List[str] = []
+            for member in members:
+                if isinstance(member, bytes):
+                    member = member.decode()
+                # member format: "<micros>:<task_id>"
+                _, _, tid = member.partition(":")
+                task_ids.append(tid)
+
+            payload_dicts = await self._fetch_payloads(owner, task_ids)
+
+            for idx, (tid, task_dict) in enumerate(zip(task_ids, payload_dicts)):
+                # Whether we keep this row or skip it, the cursor advances
+                # past it -- we've fully inspected this index position.
+                next_cursor = cursor + idx + 1
+                task = self._dict_to_task(task_dict)
+                if task is None:
+                    continue
+                if not self._passes_filters(task, params):
+                    continue
+                collected.append(task)
+                if len(collected) >= page_size:
+                    page_full = True
+                    break
+
+            consumed = len(members)
+            cursor += consumed
+            if page_full:
+                break
+            if consumed < window:
+                # Exhausted the sorted set with this read.
+                exhausted = True
+                break
+
+        # Trim and decide whether a next page exists.
+        tasks_page = collected[:page_size]
+        next_page_token: Optional[str] = None
+        if len(tasks_page) == page_size and not exhausted and next_cursor < total_size:
+            next_page_token = self._encode_page_token(next_cursor, owner)
+
+        return ListTasksResponse(
+            tasks=tasks_page,
+            next_page_token=next_page_token or "",
+            page_size=page_size,
+            total_size=total_size,
+        )
 
 
-class RedisJSONTaskStore(TaskStore):
-    """Redis JSON-backed TaskStore for native JSON operations.
+class RedisTaskStore(_RedisTaskStoreBase):
+    """Redis hash-backed TaskStore with owner-scoped keys (v1.1 contract)."""
 
-    Requires Redis server with RedisJSON module. Provides better performance
-    for complex nested data structures and JSONPath queries.
+    def _write_payload(
+        self,
+        pipe: Any,
+        task_key: str,
+        task_dict: Dict[str, Any],
+        owner: str,
+        task: Task,
+        last_updated: str,
+    ) -> None:
+        """Stage HSET of the task hash, including metadata columns."""
+        mapping: Dict[str, str] = {
+            "task_payload": json.dumps(task_dict),
+            "owner": owner,
+            "context_id": task.context_id,
+            "last_updated": last_updated,
+            "protocol_version": "1.0",
+        }
+        pipe.hset(task_key, mapping=mapping)
+
+    async def _read_payload(self, task_key: str) -> Optional[Dict[str, Any]]:
+        """Read task_payload from the Redis hash and decode the JSON blob."""
+        data = await self.redis.hgetall(task_key)
+        if not data:
+            return None
+        payload = data.get(b"task_payload") or data.get("task_payload")
+        if payload is None:
+            return None
+        if isinstance(payload, bytes):
+            payload = payload.decode()
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+
+    def _stage_payload_delete(self, pipe: Any, task_key: str) -> None:
+        """Stage DEL of the hash key."""
+        pipe.delete(task_key)
+
+    async def _fetch_payloads(
+        self, owner: str, task_ids: List[str]
+    ) -> List[Optional[Dict[str, Any]]]:
+        """Pipeline HGET of each task_payload field, in order."""
+        pipe = self.redis.pipeline(transaction=False)
+        for tid in task_ids:
+            pipe.hget(self._task_key(owner, tid), "task_payload")
+        raw_values = await pipe.execute()
+
+        results: List[Optional[Dict[str, Any]]] = []
+        for raw in raw_values:
+            if raw is None:
+                results.append(None)
+                continue
+            if isinstance(raw, bytes):
+                raw = raw.decode()
+            try:
+                results.append(json.loads(raw))
+            except json.JSONDecodeError:
+                results.append(None)
+        return results
+
+
+class RedisJSONTaskStore(_RedisTaskStoreBase):
+    """RedisJSON-backed TaskStore with owner-scoped keys (v1.1 contract).
+
+    Stores the task payload as a native JSON document at the root path ``$``.
+    Requires a Redis server with the RedisJSON module loaded (e.g.
+    ``redis/redis-stack``). The per-owner secondary index and score hash are
+    plain Redis structures, identical to :class:`RedisTaskStore`.
     """
 
-    def __init__(self, redis_client: redis.Redis, prefix: str = "task:"):
-        """Initialize the Redis JSON task store.
-
-        Args:
-            redis_client: Redis client instance with JSON support
-            prefix: Key prefix for task storage
-        """
-        self.redis = redis_client
-        self.prefix = prefix
-
-    def _task_key(self, task_id: str) -> str:
-        """Generate the Redis key for a task."""
-        return f"{self.prefix}{task_id}"
-
-    async def save(self, task: Task, context: ServerCallContext | None = None) -> None:
-        """Save a task to Redis using JSON.
-
-        Args:
-            task: Task instance to save
-            context: Optional server call context (unused, for interface compatibility)
-        """
-        task_data = task.model_dump() if hasattr(task, "model_dump") else task
-        await self.redis.json().set(self._task_key(task.id), "$", task_data)  # type: ignore[misc]
-
-    async def get(
-        self, task_id: str, context: ServerCallContext | None = None
-    ) -> Optional[Task]:
-        """Retrieve a task from Redis using JSON.
-
-        Args:
-            task_id: Task identifier
-            context: Optional server call context (unused, for interface compatibility)
-
-        Returns:
-            Task instance or None if not found
-        """
-        try:
-            result = await self.redis.json().get(self._task_key(task_id))  # type: ignore[misc]
-            if result:
-                # RedisJSON get with JSONPath can return list or dict
-                if isinstance(result, list) and result:
-                    task_data = result[0]  # type: ignore[misc]
-                elif isinstance(result, dict):
-                    task_data = result  # type: ignore[assignment]
-                else:
-                    return None
-                return Task(**task_data)  # type: ignore[misc]
-            return None
-        except (Exception,):  # type: ignore[misc]
-            return None
-
-    async def delete(
-        self, task_id: str, context: ServerCallContext | None = None
+    def _write_payload(
+        self,
+        pipe: Any,
+        task_key: str,
+        task_dict: Dict[str, Any],
+        owner: str,
+        task: Task,
+        last_updated: str,
     ) -> None:
-        """Delete a task from Redis.
+        """Stage a JSON.SET of the task document at root ``$``.
 
-        Args:
-            task_id: Task identifier
-            context: Optional server call context (unused, for interface compatibility)
+        Uses ``execute_command`` directly to avoid relying on the JSON helper
+        wrapper from inside an async pipeline (the helper class is sync-only;
+        the raw command works on any pipeline).
         """
-        await self.redis.delete(self._task_key(task_id))  # type: ignore[misc]
+        pipe.execute_command("JSON.SET", task_key, "$", json.dumps(task_dict))
 
-    async def update_task(self, task_id: str, updates: Dict[str, Any]) -> bool:
-        """Update an existing task in Redis using JSON.
+    @staticmethod
+    def _normalize_json_result(raw: Any) -> Optional[Dict[str, Any]]:
+        """Coerce a JSON.GET response into a single task-dict (or None)."""
+        if raw is None:
+            return None
+        # Async client returns bytes/str (no JSON helper decode); decode here.
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                raw = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+        elif isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                return None
+        if isinstance(raw, list):
+            if not raw:
+                return None
+            first = raw[0]
+            return first if isinstance(first, dict) else None
+        if isinstance(raw, dict):
+            return raw
+        return None
 
-        Args:
-            task_id: Task identifier
-            updates: Dictionary of fields to update
+    async def _read_payload(self, task_key: str) -> Optional[Dict[str, Any]]:
+        """Read the JSON document at the task key.
 
-        Returns:
-            True if task was updated, False if task doesn't exist
+        Returns the decoded dict, or None if the key is absent or empty.
         """
         try:
-            task = await self.get(task_id)
-            if task is None:
-                return False
+            raw = await self.redis.execute_command("JSON.GET", task_key)
+        except Exception:
+            return None
+        return self._normalize_json_result(raw)
 
-            task_data = task.model_dump() if hasattr(task, "model_dump") else task  # type: ignore[misc]
-            task_data.update(updates)  # type: ignore[misc]
-            updated_task = Task(**task_data)  # type: ignore[misc]
-            await self.save(updated_task)
-            return True
-        except Exception:  # type: ignore[misc]
-            return False
+    def _stage_payload_delete(self, pipe: Any, task_key: str) -> None:
+        """Stage a JSON.DEL of the root document.
 
-    async def list_task_ids(self, pattern: str = "*") -> List[str]:
-        """List all task IDs matching a pattern.
-
-        Args:
-            pattern: Pattern to match task IDs against
-
-        Returns:
-            List of task IDs
+        Equivalent to ``DEL`` for a key whose only content is its JSON
+        document, but uses the native JSON op for clarity.
         """
-        keys = await self.redis.keys(f"{self.prefix}{pattern}")  # type: ignore[misc]
-        return [key.decode().replace(self.prefix, "") for key in keys]  # type: ignore[misc]
+        pipe.execute_command("JSON.DEL", task_key)
 
-    async def task_exists(self, task_id: str) -> bool:
-        """Check if a task exists in Redis.
+    async def _fetch_payloads(
+        self, owner: str, task_ids: List[str]
+    ) -> List[Optional[Dict[str, Any]]]:
+        """Pipeline JSON.GET of each task document, in order."""
+        try:
+            pipe = self.redis.pipeline(transaction=False)
+            for tid in task_ids:
+                pipe.execute_command("JSON.GET", self._task_key(owner, tid))
+            raw_values = await pipe.execute()
+        except Exception:
+            # Fall back to sequential reads if pipelining JSON ops fails.
+            return await super()._fetch_payloads(owner, task_ids)
 
-        Args:
-            task_id: Task identifier
-
-        Returns:
-            True if task exists, False otherwise
-        """
-        return bool(await self.redis.exists(self._task_key(task_id)))  # type: ignore[misc]
+        return [self._normalize_json_result(raw) for raw in raw_values]
